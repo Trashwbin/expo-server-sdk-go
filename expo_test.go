@@ -439,3 +439,67 @@ func TestValidatePayload(t *testing.T) {
 		t.Error("big payload should fail validation")
 	}
 }
+
+// --- Concurrent batch sending ---
+
+func TestSendConcurrentBatches(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		// Simulate some latency so concurrent requests overlap
+		time.Sleep(50 * time.Millisecond)
+
+		var msgs []json.RawMessage
+		json.NewDecoder(r.Body).Decode(&msgs)
+
+		tickets := make([]map[string]any, len(msgs))
+		for i := range msgs {
+			tickets[i] = map[string]any{"status": "ok", "id": fmt.Sprintf("t-%d", i)}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"data": tickets})
+	}))
+	defer srv.Close()
+
+	client := expox.NewClient(
+		expox.WithHost(srv.URL),
+		expox.WithBatchSize(10),
+		expox.WithMaxConcurrent(6),
+	)
+
+	// 50 messages with batch size 10 = 5 batches, should run concurrently
+	msgs := make([]expox.Message, 50)
+	for i := range msgs {
+		msgs[i] = expox.Message{To: fmt.Sprintf("token-%d", i), Body: "test"}
+	}
+
+	start := time.Now()
+	result, err := client.Send(context.Background(), msgs)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SuccessCount != 50 {
+		t.Errorf("SuccessCount = %d, want 50", result.SuccessCount)
+	}
+	if len(result.Results) != 50 {
+		t.Errorf("Results len = %d, want 50", len(result.Results))
+	}
+	// 5 batches * 50ms each = 250ms sequential; concurrent should be ~50-100ms
+	if elapsed > 200*time.Millisecond {
+		t.Errorf("expected concurrent execution < 200ms, got %v", elapsed)
+	}
+	if calls.Load() != 5 {
+		t.Errorf("expected 5 batch calls, got %d", calls.Load())
+	}
+
+	// Verify result ordering is preserved
+	for i, r := range result.Results {
+		expected := fmt.Sprintf("token-%d", i)
+		if r.Token != expected {
+			t.Errorf("result[%d].Token = %q, want %q", i, r.Token, expected)
+			break
+		}
+	}
+}

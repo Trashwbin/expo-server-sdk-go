@@ -3,44 +3,50 @@ package expox
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/Trashwbin/expo-server-sdk-go/types"
 )
 
-// Send sends push notifications in batches and returns aggregated results.
+// batchOutcome holds the result of a single batch send, keyed by chunk index
+// to preserve ordering when batches are sent concurrently.
+type batchOutcome struct {
+	index   int
+	results []SendResult
+}
+
+// Send sends push notifications in batches concurrently.
+// Concurrency is bounded by the Client's connection semaphore (MaxConcurrent).
 // Partial batch failures are collected into the result rather than aborting.
 func (c *Client) Send(ctx context.Context, messages []Message) (*BatchResult, error) {
 	if len(messages) == 0 {
 		return &BatchResult{}, nil
 	}
 
-	result := &BatchResult{
-		Results: make([]SendResult, 0, len(messages)),
-	}
+	chunks := ChunkMessages(messages, c.batchSize)
+	outcomes := make([]batchOutcome, len(chunks))
 
-	for _, batch := range ChunkMessages(messages, c.batchSize) {
-		batchResults, err := c.sendBatch(ctx, batch)
-		if err != nil {
-			for _, msg := range batch {
-				result.Results = append(result.Results, SendResult{
-					Token:        msg.To,
-					ErrorMessage: err.Error(),
-				})
-				result.FailureCount++
+	var wg sync.WaitGroup
+	for i, batch := range chunks {
+		wg.Add(1)
+		go func(idx int, msgs []Message) {
+			defer wg.Done()
+			results, err := c.sendBatch(ctx, msgs)
+			if err != nil {
+				results = make([]SendResult, len(msgs))
+				for j, msg := range msgs {
+					results[j] = SendResult{
+						Token:        msg.To,
+						ErrorMessage: err.Error(),
+					}
+				}
 			}
-			continue
-		}
-		for _, r := range batchResults {
-			result.Results = append(result.Results, r)
-			if r.Success {
-				result.SuccessCount++
-			} else {
-				result.FailureCount++
-			}
-		}
+			outcomes[idx] = batchOutcome{index: idx, results: results}
+		}(i, batch)
 	}
+	wg.Wait()
 
-	return result, nil
+	return aggregateResults(outcomes), nil
 }
 
 // SendSingle sends a push notification to a single recipient.
@@ -55,30 +61,48 @@ func (c *Client) SendSingle(ctx context.Context, msg Message) (*SendResult, erro
 	return &result.Results[0], nil
 }
 
-// SendBroadcast sends the same notification content to many recipients.
+// SendBroadcast sends the same notification content to many recipients concurrently.
 // Tokens are batched and sent using Expo's array-to field for efficiency.
 func (c *Client) SendBroadcast(ctx context.Context, tokens []string, msg Message) (*BatchResult, error) {
 	if len(tokens) == 0 {
 		return &BatchResult{}, nil
 	}
 
-	result := &BatchResult{
-		Results: make([]SendResult, 0, len(tokens)),
+	chunks := ChunkReceiptIDs(tokens, c.batchSize)
+	outcomes := make([]batchOutcome, len(chunks))
+
+	var wg sync.WaitGroup
+	for i, batch := range chunks {
+		wg.Add(1)
+		go func(idx int, toks []string) {
+			defer wg.Done()
+			results, err := c.sendBroadcastBatch(ctx, toks, msg)
+			if err != nil {
+				results = make([]SendResult, len(toks))
+				for j, tok := range toks {
+					results[j] = SendResult{
+						Token:        tok,
+						ErrorMessage: err.Error(),
+					}
+				}
+			}
+			outcomes[idx] = batchOutcome{index: idx, results: results}
+		}(i, batch)
+	}
+	wg.Wait()
+
+	return aggregateResults(outcomes), nil
+}
+
+func aggregateResults(outcomes []batchOutcome) *BatchResult {
+	total := 0
+	for _, o := range outcomes {
+		total += len(o.results)
 	}
 
-	for _, batch := range ChunkReceiptIDs(tokens, c.batchSize) {
-		batchResults, err := c.sendBroadcastBatch(ctx, batch, msg)
-		if err != nil {
-			for _, token := range batch {
-				result.Results = append(result.Results, SendResult{
-					Token:        token,
-					ErrorMessage: err.Error(),
-				})
-				result.FailureCount++
-			}
-			continue
-		}
-		for _, r := range batchResults {
+	result := &BatchResult{Results: make([]SendResult, 0, total)}
+	for _, o := range outcomes {
+		for _, r := range o.results {
 			result.Results = append(result.Results, r)
 			if r.Success {
 				result.SuccessCount++
@@ -87,8 +111,7 @@ func (c *Client) SendBroadcast(ctx context.Context, tokens []string, msg Message
 			}
 		}
 	}
-
-	return result, nil
+	return result
 }
 
 func (c *Client) sendBatch(ctx context.Context, messages []Message) ([]SendResult, error) {
