@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -363,5 +364,78 @@ func TestSendBroadcast(t *testing.T) {
 	}
 	if result.SuccessCount != 3 {
 		t.Errorf("SuccessCount = %d, want 3", result.SuccessCount)
+	}
+}
+
+// --- User-Agent header ---
+
+func TestUserAgentHeader(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{"status": "ok", "id": "ua-test"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := expox.NewClient(expox.WithHost(srv.URL))
+	client.SendSingle(context.Background(), expox.Message{To: "t", Body: "b"})
+
+	if !strings.HasPrefix(gotUA, "expo-server-sdk-go/") {
+		t.Errorf("User-Agent = %q, want prefix expo-server-sdk-go/", gotUA)
+	}
+}
+
+// --- Retry-After header ---
+
+func TestRetryAfterHeader(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{"status": "ok", "id": "ra-test"}},
+		})
+	}))
+	defer srv.Close()
+
+	client := expox.NewClient(
+		expox.WithHost(srv.URL),
+		expox.WithRetryMinTimeout(10*time.Millisecond),
+	)
+	start := time.Now()
+	result, err := client.SendSingle(context.Background(), expox.Message{To: "t", Body: "b"})
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success {
+		t.Error("expected success")
+	}
+	// Retry-After: 1 means 1 second wait
+	if elapsed < 900*time.Millisecond {
+		t.Errorf("expected ~1s wait from Retry-After, got %v", elapsed)
+	}
+}
+
+// --- Payload validation ---
+
+func TestValidatePayload(t *testing.T) {
+	small := expox.Message{To: "t", Body: "hello"}
+	if err := expox.ValidatePayload(small); err != nil {
+		t.Errorf("small payload should pass: %v", err)
+	}
+
+	big := expox.Message{To: "t", Body: strings.Repeat("x", 5000)}
+	if err := expox.ValidatePayload(big); err == nil {
+		t.Error("big payload should fail validation")
 	}
 }

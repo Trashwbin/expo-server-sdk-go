@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,8 @@ import (
 // ---- Constants ----
 
 const (
+	Version = "0.1.0"
+
 	DefaultHost     = "https://exp.host"
 	DefaultBasePath = "/--/api/v2"
 
@@ -40,7 +43,12 @@ const (
 
 	DefaultRateLimit = 600
 	DefaultBurst     = 100
+
+	// MaxPayloadSize is the maximum total notification payload size (bytes).
+	MaxPayloadSize = 4096
 )
+
+var userAgent = "expo-server-sdk-go/" + Version
 
 // ---- Type aliases for convenience ----
 
@@ -227,6 +235,7 @@ func (c *Client) doRequest(ctx context.Context, path string, body any) (*http.Re
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("User-Agent", userAgent)
 	if contentEncoding != "" {
 		req.Header.Set("Content-Encoding", contentEncoding)
 	}
@@ -270,7 +279,7 @@ func (c *Client) doRequestWithRetry(ctx context.Context, path string, body any) 
 				Message:    fmt.Sprintf("rate limited after %d retries", c.maxRetries),
 			}
 		}
-		backoff := c.retryMin << time.Duration(attempt)
+		backoff := parseRetryAfter(resp.Header.Get("Retry-After"), c.retryMin<<time.Duration(attempt))
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -317,6 +326,37 @@ func decodeResponse[T any](resp *http.Response) (T, error) {
 	}
 
 	return result.Data, nil
+}
+
+// parseRetryAfter parses the Retry-After header value.
+// Supports both delay-seconds ("2") and HTTP-date formats.
+// Falls back to fallback if the header is empty or unparseable.
+func parseRetryAfter(header string, fallback time.Duration) time.Duration {
+	if header == "" {
+		return fallback
+	}
+	if secs, err := strconv.Atoi(header); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		d := time.Until(t)
+		if d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
+// ValidatePayload checks that a message's JSON payload does not exceed MaxPayloadSize.
+func ValidatePayload(msg Message) error {
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	if len(b) > MaxPayloadSize {
+		return fmt.Errorf("expox: payload size %d exceeds max %d bytes", len(b), MaxPayloadSize)
+	}
+	return nil
 }
 
 func (c *Client) acquireSem(ctx context.Context) error {
